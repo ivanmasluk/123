@@ -1,219 +1,199 @@
-# Проект 8. Эксплуатация Kafka: 3 брокера, безопасность, инцидент
+# Проект 3. Группа без потерь: ручной коммит, пул, kill консьюмера
+
+Консьюмер-группа обрабатывает события заказов и пишет результат во «внешнюю систему» (SQLite).  
+Оффсет коммитится **только после** успешной обработки. Падение процесса не даёт потерь и не создаёт дублей записей.
 
 ## Архитектура
 
 ```
-┌──────────┐  ┌──────────┐  ┌──────────┐
-│ kafka-1  │  │ kafka-2  │  │ kafka-3  │
-│ broker+  │  │ broker+  │  │ broker+  │
-│controller│  │controller│  │controller│
-│ :9092    │  │ :9192    │  │ :9292    │
-└────┬─────┘  └────┬─────┘  └────┬─────┘
-     │             │             │
-     └─────────────┴─────────────┘
-            KRaft quorum
-            SASL/PLAIN
-            ACL enforced
+Kafka topic "orders" (6 partitions)
+        │
+        ▼
+┌─────────────────── consumer group: orders-processors ───────────────────┐
+│  process A (client.id=orders-consumer-a)   process B (...-b)            │
+│  ┌─────────┐  queue(max=32)  ┌──────────────┐                           │
+│  │ poll()  │ ──────────────► │ worker pool  │ ──► OrderStore (SQLite)   │
+│  │ thread  │   pause/resume  │ (N threads)  │     UNIQUE(event_id)      │
+│  └─────────┘                 └──────────────┘                           │
+│        │ commit(sync) after success                                     │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **KRaft** (combined broker+controller), 3 узла
-- **replication.factor=3**, **min.insync.replicas=2**
-- **unclean.leader.election.enable=false**
-- **SASL/PLAIN** + ACL (`allow.everyone.if.no.acl.found=false`)
-- Пользователи: `admin` (super), `producer-app` (write), `analyst` (read)
-
-## Быстрый старт
+## Запуск
 
 ```bash
-# 1. Поднять кластер
-docker compose up -d
+docker compose up -d          # Kafka
+python -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+export PYTHONPATH=src
 
-# 2. Дождаться готовности (~40–60 сек)
-docker compose ps
+# топик создаётся продюсером
+python src/produce_orders.py --count 200 --orders 40
 
-# 3. Скопировать client-конфиги в контейнер и выполнить setup
-docker cp config/admin.properties kafka-1:/tmp/admin.properties
-docker cp config/producer.properties kafka-1:/tmp/producer.properties
-docker cp config/analyst.properties kafka-1:/tmp/analyst.properties
+# 2–3 консьюмера (разные терминалы)
+python src/consumer.py --id a --workers 4 --queue-size 32 --work-ms 50
+python src/consumer.py --id b --workers 4 --queue-size 32 --work-ms 50
+python src/consumer.py --id c --workers 4 --queue-size 32 --work-ms 50
 
-# Удобнее: смонтировать ./config и ./scripts (см. ниже) или выполнять команды вручную.
-
-docker exec -it kafka-1 bash -c '
-  export BOOTSTRAP=kafka-1:9092
-  # создать admin client props внутри, если не скопировали
-  cat > /tmp/admin.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
-EOF
-'
-
-# 4. Создать топик + ACL (из хоста через docker exec)
-docker exec kafka-1 kafka-topics.sh \
-  --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --create --if-not-exists \
-  --topic orders --partitions 3 --replication-factor 3 \
-  --config min.insync.replicas=2
-
-docker exec kafka-1 kafka-topics.sh \
-  --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --describe --topic orders
+# статистика внешней системы
+python src/stats.py
 ```
 
-Ожидаемый `--describe` (пример):
+Graceful stop: `Ctrl+C` / `kill -TERM <pid>` → `wakeup()` → drain workers → sync commit → `close()`.
+
+## 1. Ручной коммит
+
+В коде явно:
+
+```python
+"enable.auto.commit": False
+...
+self.consumer.commit(offsets=tps, asynchronous=False)
+```
+
+Коммит вызывается **после** успешного `store.process(...)` (и периодически по уже завершённым offset’ам).
+
+**Почему синхронный commit:**  
+При `asynchronous=True` процесс может умереть между «обработали» и фактической записью offset в Kafka → при рестарте сообщение обработается снова. Для нашего сценария (идемпотентная запись + at-least-once) sync commit уменьшает окно редоставки. Асинхронный commit уместен, когда допустима более частая редоставка и важнее throughput poll-цикла.
+
+## 2. Пул + backpressure (pause / resume)
+
+- `poll()` только читает и кладёт `WorkItem` в `queue.Queue(maxsize=N)`.
+- Обработка — в `ThreadPoolExecutor` (не в poll-потоке).
+- Когда очередь почти полна → `consumer.pause(assignment)`.
+- Когда очередь ≤ N/2 → `consumer.resume(assignment)`.
+
+Зачем: если обрабатывать «в лоб» в poll-потоке, долгий IO блокирует `poll()` → риск превысить `max.poll.interval.ms` → rebalance storm.  
+Pause останавливает новые fetch’и, но **не** мешает слать heartbeat (poll с пустым результатом / короткий poll при ожидании слота очереди).
+
+Логи:
 
 ```
-Topic: orders  PartitionCount: 3  ReplicationFactor: 3
-  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
-  Partition: 1  Leader: 2  Replicas: 1,2,3  Isr: 1,2,3
-  Partition: 2  Leader: 3  Replicas: 1,2,3  Isr: 1,2,3
+[orders-consumer-a] PAUSE partitions (queue full=31)
+[orders-consumer-a] RESUME partitions (queue=12)
 ```
 
-## ACL
+## 3. Graceful shutdown
+
+```python
+signal SIGTERM/SIGINT → request_stop() → consumer.wakeup()
+```
+
+`wakeup()` прерывает `poll()`, цикл выходит в `finally`:
+
+1. дождаться in-flight workers (до 15 с);
+2. отправить poison-pill в очередь;
+3. `executor.shutdown(wait=True)`;
+4. **финальный sync commit**;
+5. `consumer.close()`.
+
+Пример лога:
+
+```
+[orders-consumer-a] signal 15
+[orders-consumer-a] shutting down...
+[orders-consumer-a] COMMIT [(0, 41), (2, 38)]
+[orders-consumer-a] stats={'processed': 95, 'duplicates': 0, 'errors': 0} ...
+[orders-consumer-a] graceful shutdown complete
+```
+
+## 4. Идемпотентность
+
+Таблица `processed_orders` с `event_id TEXT PRIMARY KEY`.  
+Повторная обработка того же события → `IntegrityError` → статус `duplicate`, **новая строка не создаётся**.
+
+```python
+INSERT INTO processed_orders (...) VALUES (...)
+# on conflict → return "duplicate"
+```
+
+Это закрывает at-least-once: редоставка после kill безопасна.
+
+## 5. Эксперимент «убей консьюмера»
+
+### Команды
 
 ```bash
-# producer-app → WRITE, DESCRIBE
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:producer-app \
-  --operation Write --operation Describe --topic orders
-
-# analyst → READ, DESCRIBE
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:analyst \
-  --operation Read --operation Describe --topic orders
-
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:analyst --operation Read --group '*'
+chmod +x scripts/kill_experiment.sh
+# нужен запущенный docker compose (Kafka)
+bash scripts/kill_experiment.sh
 ```
 
-### Проверка запрета
+Пошагово вручную:
 
 ```bash
-# analyst НЕ может писать → ошибка авторизации
-docker exec -i kafka-1 bash -c '
-cat > /tmp/analyst.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="analyst" password="analyst-secret";
-EOF
-echo "should-fail" | kafka-console-producer.sh \
-  --bootstrap-server kafka-1:9092 \
-  --producer.config /tmp/analyst.properties \
-  --topic orders
-'
-# Ожидаем: TopicAuthorizationException / Not authorized
+export PYTHONPATH=src
+python -c "from store import OrderStore; OrderStore().reset()"
+python src/produce_orders.py --count 200 --orders 40
+
+python src/consumer.py --id a --workers 2 --work-ms 80 &
+PID_A=$!
+python src/consumer.py --id b --workers 2 --work-ms 80 &
+PID_B=$!
+
+sleep 6
+python src/stats.py          # например rows≈40–80 (частично)
+
+kill -9 $PID_A               # жёсткое убийство mid-batch
+python src/stats.py
+
+python src/consumer.py --id a --workers 2 --work-ms 80 &
+# ждать, пока rows не станет 200
+python src/stats.py
+
+kill -TERM $PID_B            # graceful остальных
 ```
 
-В логах брокера будет запись об отказе в авторизации.
+### Ожидаемые числа (типичный прогон)
 
-## Падение узла
+| Этап | rows (уникальные event_id) | duplicates (в логах) | Потери |
+|------|----------------------------|----------------------|--------|
+| После produce | 0 в store / 200 в топике | — | — |
+| После частичной обработки | 40–100 | 0 | 0 |
+| Сразу после kill -9 | то же (незакоммиченные уйдут в re-delivery) | 0 | 0 |
+| После рестарта и догона | **200** | ≥0 (редоставка уже обработанных) | **0** |
+| Дубли в store | **0** (PRIMARY KEY) | — | — |
 
-```bash
-# 1. Describe до
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
+Смысл:
 
-# 2. Остановить брокер
-docker stop kafka-3
+- **Потерь нет:** незакоммиченные offset’ы читаются снова.
+- **Дублей в результате нет:** `event_id` уникален во внешней системе.
+- В логах консьюмера могут быть `duplicates: N` — это как раз редоставки, отсечённые идемпотентностью.
 
-# 3. Describe после — ISR сократится (например Isr: 1,2)
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
+Пример финального вывода:
 
-# 4. Продолжить писать (min.insync.replicas=2 → при 2 живых ISR запись работает)
-docker exec -i kafka-1 bash -c '
-cat > /tmp/producer.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="producer-app" password="producer-secret";
-acks=all
-EOF
-echo "still-alive" | kafka-console-producer.sh \
-  --bootstrap-server kafka-1:9092 \
-  --producer.config /tmp/producer.properties \
-  --topic orders
-'
-
-# 5. Вернуть узел
-docker start kafka-3
-sleep 20
-
-# 6. ISR снова полный
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
+```text
+{'rows': 200, 'unique_orders': 40, 'db': '.../data/orders_result.db'}
 ```
 
-## unclean.leader.election.enable = false
+## Параметры, связанные с max.poll.interval.ms
 
-**Почему выключен:**  
-При `true` брокер вне ISR может стать лидером → **потеря/расхождение данных** (клиенты прочитают сообщения, которых не было у большинства реплик, или «откатятся» committed offsets).
+| Параметр | Значение по умолчанию в коде | Роль |
+|----------|------------------------------|------|
+| `max.poll.interval.ms` | 300000 (5 мин) | лимит между poll при обработке |
+| `queue_size` | 32 | ограничение in-memory работы |
+| `workers` | 4 | параллелизм IO |
+| `work_ms` | 50 | имитация медленной внешней системы |
 
-При `false` (наш выбор) лидер выбирается только из ISR. Если ISR пуст — партиция недоступна, но **данные не расходятся**. Для бизнеса это предпочтительнее silent data loss.
-
-Задано в `docker-compose.yml`: `KAFKA_CFG_UNCLEAN_LEADER_ELECTION_ENABLE: "false"`.
-
-## Rolling upgrade (без потери доступности)
-
-Порядок для KRaft combined-mode (broker+controller на каждом узле):
-
-1. **Проверить здоровье**: 0 URP, ISR полные, контроллерный quorum жив  
-   (`kafka-topics.sh --describe`, `kafka-metadata-quorum.sh --describe --status`).
-2. **Обновить один узел за раз**, начиная с **не-лидера** партиций, если возможно (или любого, но по одному).
-3. На узле N:
-   - `docker stop kafka-N`
-   - обновить image / пакет
-   - `docker start kafka-N`
-4. **Ждать**:
-   - брокер вошёл в cluster;
-   - **ISR восстановился** для всех партиций (`--describe`);
-   - metadata quorum показывает узел в voters / не отстаёт.
-5. Только после полного восстановления ISR и отсутствия URP — переходить к следующему узлу.
-6. Контроллеры: при combined mode quorum сам переживёт уход одного voter (3 voters → majority=2). Не останавливать два контроллера одновременно.
-7. Финальная проверка: produce/consume, `--describe`, quorum status, URP=0.
-
-Между шагами **обязательно** ждать ISR. Иначе можно уйти в under-min-ISR и остановить запись (`acks=all` + `min.insync.replicas=2`).
-
-## Метрики (минимум 6)
-
-| # | Метрика | Команда |
-|---|---------|---------|
-| 1 | URP (under-replicated partitions) | `kafka-topics.sh --describe` и сравнение Replicas vs Isr |
-| 2 | ISR / leaders | `kafka-topics.sh --describe --topic orders` |
-| 3 | Consumer lag | `kafka-consumer-groups.sh --describe --all-groups` |
-| 4 | Disk / log dirs | `kafka-log-dirs.sh --describe --json` |
-| 5 | Broker API / доступность | `kafka-broker-api-versions.sh --bootstrap-server ...` |
-| 6 | Controller / metadata quorum | `kafka-metadata-quorum.sh --describe --status` |
-
-Скрипт: `scripts/04_metrics.sh`.
-
-## Инцидент
-
-Воспроизведение under-replicated partitions: `scripts/05_incident_urp.sh`  
-Разбор, гипотезы, действия: **runbook.md**.
+Pause/resume не даёт очереди расти бесконечно и удерживает время «между полезными poll» под контролем: poll-поток не блокируется на IO.
 
 ## Файлы
 
 | Файл | Назначение |
 |------|------------|
-| docker-compose.yml | 3× Kafka KRaft + SASL |
-| config/*.properties | client JAAS для admin / producer / analyst |
-| scripts/01_setup_topic_and_acl.sh | топик RF=3 + ACL |
-| scripts/02_test_acl_denied.sh | проверка запрета записи |
-| scripts/03_broker_failure.sh | падение и восстановление |
-| scripts/04_metrics.sh | сбор 6+ метрик |
-| scripts/05_incident_urp.sh | воспроизведение URP |
-| runbook.md | инцидент: симптомы → метрики → действия |
-| README.md | этот файл |
+| `src/consumer.py` | группа, manual commit, pool, pause/resume, wakeup |
+| `src/store.py` | внешняя система + UNIQUE event_id |
+| `src/produce_orders.py` | генерация событий |
+| `src/stats.py` | счётчик записей |
+| `scripts/kill_experiment.sh` | полный эксперимент kill -9 |
+| `docker-compose.yml` | Kafka |
+| `README.md` | этот файл |
 
-## Пользователи
+## Краткий чеклист приёмки
 
-| User | Password | Права |
-|------|----------|-------|
-| admin | admin-secret | super.user |
-| producer-app | producer-secret | Write/Describe на `orders` |
-| analyst | analyst-secret | Read/Describe на `orders` + Read group |
+- [x] `enable.auto.commit=false`, commit после обработки (sync)
+- [x] обработка в пуле, не в poll-потоке
+- [x] pause/resume при полной/пустой очереди
+- [x] graceful shutdown через `wakeup()` + финальный commit
+- [x] идемпотентность по `event_id`
+- [x] kill -9 → re-delivery → rows=N, дублей в store=0
