@@ -1,156 +1,219 @@
-# Event Sourcing + CQRS + Outbox + Saga (минимальный рабочий пример)
+# Проект 8. Эксплуатация Kafka: 3 брокера, безопасность, инцидент
 
-## Схема потоков
+## Архитектура
 
 ```
-[Клиент]
-    │
-    ▼
-[Order Service]  ── пишет событие в events + outbox (одна транзакция)
-    │
-    │  (падение здесь НЕ теряет событие — оно уже в outbox)
-    ▼
-[Outbox Relay]   ── читает outbox, публикует в event_bus, помечает sent
-    │
-    ▼
-[Event Bus]      ── таблица event_bus (имитация Kafka topic)
-    │
-    ├──► [Projection Service]  (идемпотентный consumer)
-    │         обновляет read-модель orders_view
-    │
-    └──► [Saga / Choreography]
-              order_created  → Payment
-              order_paid     → Inventory
-              inventory_reserved → Delivery
-              при ошибке     → компенсирующие события
+┌──────────┐  ┌──────────┐  ┌──────────┐
+│ kafka-1  │  │ kafka-2  │  │ kafka-3  │
+│ broker+  │  │ broker+  │  │ broker+  │
+│controller│  │controller│  │controller│
+│ :9092    │  │ :9192    │  │ :9292    │
+└────┬─────┘  └────┬─────┘  └────┬─────┘
+     │             │             │
+     └─────────────┴─────────────┘
+            KRaft quorum
+            SASL/PLAIN
+            ACL enforced
 ```
 
-## Как запускать
+- **KRaft** (combined broker+controller), 3 узла
+- **replication.factor=3**, **min.insync.replicas=2**
+- **unclean.leader.election.enable=false**
+- **SASL/PLAIN** + ACL (`allow.everyone.if.no.acl.found=false`)
+- Пользователи: `admin` (super), `producer-app` (write), `analyst` (read)
+
+## Быстрый старт
 
 ```bash
-python -m venv venv
-source venv/bin/activate   # Windows: venv\Scripts\activate
-pip install -r requirements.txt
+# 1. Поднять кластер
+docker compose up -d
 
-# инициализация БД
-python init_db.py
+# 2. Дождаться готовности (~40–60 сек)
+docker compose ps
 
-# в отдельных терминалах (или через demo.sh):
-python relay.py            # outbox → event_bus
-python projection_service.py
-python order_service.py    # HTTP API на :8000
+# 3. Скопировать client-конфиги в контейнер и выполнить setup
+docker cp config/admin.properties kafka-1:/tmp/admin.properties
+docker cp config/producer.properties kafka-1:/tmp/producer.properties
+docker cp config/analyst.properties kafka-1:/tmp/analyst.properties
+
+# Удобнее: смонтировать ./config и ./scripts (см. ниже) или выполнять команды вручную.
+
+docker exec -it kafka-1 bash -c '
+  export BOOTSTRAP=kafka-1:9092
+  # создать admin client props внутри, если не скопировали
+  cat > /tmp/admin.properties <<EOF
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
+EOF
+'
+
+# 4. Создать топик + ACL (из хоста через docker exec)
+docker exec kafka-1 kafka-topics.sh \
+  --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties \
+  --create --if-not-exists \
+  --topic orders --partitions 3 --replication-factor 3 \
+  --config min.insync.replicas=2
+
+docker exec kafka-1 kafka-topics.sh \
+  --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties \
+  --describe --topic orders
 ```
 
-Быстрый сценарий одной командой:
+Ожидаемый `--describe` (пример):
+
+```
+Topic: orders  PartitionCount: 3  ReplicationFactor: 3
+  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
+  Partition: 1  Leader: 2  Replicas: 1,2,3  Isr: 1,2,3
+  Partition: 2  Leader: 3  Replicas: 1,2,3  Isr: 1,2,3
+```
+
+## ACL
 
 ```bash
-bash demo.sh
+# producer-app → WRITE, DESCRIBE
+docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties \
+  --add --allow-principal User:producer-app \
+  --operation Write --operation Describe --topic orders
+
+# analyst → READ, DESCRIBE
+docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties \
+  --add --allow-principal User:analyst \
+  --operation Read --operation Describe --topic orders
+
+docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties \
+  --add --allow-principal User:analyst --operation Read --group '*'
 ```
 
-## 1. Event Sourcing — состояние заказа из событий
+### Проверка запрета
 
-Состояние заказа **никогда не хранится** как «текущая строка».  
-Есть только поток событий:
-
-- `order_created`
-- `order_paid`
-- `order_cancelled`
-- `inventory_reserved`
-- `order_shipped`
-- `order_failed` (компенсация)
-
-Функция `rebuild_order(order_id)` в `order_service.py` читает все события по `order_id` в порядке `version` и сворачивает их в объект состояния.
-
-Пример (после `demo.sh`):
-
-```
-События заказа order-1:
-  1. order_created   {items: [...], amount: 1500}
-  2. order_paid      {payment_id: "pay-1"}
-  3. inventory_reserved {reservation_id: "res-1"}
-
-Восстановленное состояние:
-  status = "reserved"
-  amount = 1500
-  payment_id = "pay-1"
-  ...
+```bash
+# analyst НЕ может писать → ошибка авторизации
+docker exec -i kafka-1 bash -c '
+cat > /tmp/analyst.properties <<EOF
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="analyst" password="analyst-secret";
+EOF
+echo "should-fail" | kafka-console-producer.sh \
+  --bootstrap-server kafka-1:9092 \
+  --producer.config /tmp/analyst.properties \
+  --topic orders
+'
+# Ожидаем: TopicAuthorizationException / Not authorized
 ```
 
-Если прочитать поток заново — получится **то же самое** состояние.  
-Это и есть источник правды.
+В логах брокера будет запись об отказе в авторизации.
 
-## 2. CQRS-проекция
+## Падение узла
 
-- Боевое состояние = свёртка событий (Event Sourcing).
-- Витрина для чтения = таблица `orders_view` (обновляется Projection Service).
+```bash
+# 1. Describe до
+docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties --describe --topic orders
 
-До обработки события проекция **отстаёт** (eventual consistency).  
-После обработки — сходится.
+# 2. Остановить брокер
+docker stop kafka-3
 
-`demo.sh` показывает:
+# 3. Describe после — ISR сократится (например Isr: 1,2)
+docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties --describe --topic orders
 
-```
-[до проекции]  orders_view пустая или старая
-[после]        orders_view.status == "reserved"
-```
+# 4. Продолжить писать (min.insync.replicas=2 → при 2 живых ISR запись работает)
+docker exec -i kafka-1 bash -c '
+cat > /tmp/producer.properties <<EOF
+security.protocol=SASL_PLAINTEXT
+sasl.mechanism=PLAIN
+sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="producer-app" password="producer-secret";
+acks=all
+EOF
+echo "still-alive" | kafka-console-producer.sh \
+  --bootstrap-server kafka-1:9092 \
+  --producer.config /tmp/producer.properties \
+  --topic orders
+'
 
-## 3. Outbox — гарантия доставки
+# 5. Вернуть узел
+docker start kafka-3
+sleep 20
 
-В одной транзакции Order Service пишет:
-
-1. событие в `events`
-2. ту же запись в `outbox`
-
-Relay (`relay.py`) в цикле:
-
-- читает `outbox WHERE sent = 0`
-- публикует в `event_bus`
-- ставит `sent = 1`
-
-**Эксперимент потери** (уже встроен в `demo.sh`):
-
-1. Создаём заказ (событие попадает в `events` + `outbox`).
-2. «Убиваем» процесс до того, как relay успел отправить.
-3. Запускаем relay снова → событие всё равно уходит в `event_bus`.
-
-Событие не теряется, потому что оно уже зафиксировано в outbox.
-
-## 4. Идемпотентный consumer
-
-Projection Service хранит таблицу `processed_events (event_id PRIMARY KEY)`.
-
-При повторной доставке того же `event_id`:
-
-```python
-if already_processed(event_id):
-    return   # ничего не меняем
+# 6. ISR снова полный
+docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
+  --command-config /tmp/admin.properties --describe --topic orders
 ```
 
-Повторная доставка **не** удваивает обновление витрины.
+## unclean.leader.election.enable = false
 
-## 5. Saga (хореография)
+**Почему выключен:**  
+При `true` брокер вне ISR может стать лидером → **потеря/расхождение данных** (клиенты прочитают сообщения, которых не было у большинства реплик, или «откатятся» committed offsets).
 
-Выбрана **хореография** (см. `adr.md`).
+При `false` (наш выбор) лидер выбирается только из ISR. Если ISR пуст — партиция недоступна, но **данные не расходятся**. Для бизнеса это предпочтительнее silent data loss.
 
-Цепочка:
+Задано в `docker-compose.yml`: `KAFKA_CFG_UNCLEAN_LEADER_ELECTION_ENABLE: "false"`.
 
-| Событие              | Кто реагирует   | Успех                     | Отказ / компенсация              |
-|----------------------|-----------------|---------------------------|----------------------------------|
-| order_created        | Payment         | order_paid                | order_cancelled                  |
-| order_paid           | Inventory       | inventory_reserved        | payment_refunded + order_failed  |
-| inventory_reserved   | Delivery        | order_shipped             | inventory_released + order_failed|
+## Rolling upgrade (без потери доступности)
 
-Компенсации реализованы как новые события (тоже пишутся через outbox).
+Порядок для KRaft combined-mode (broker+controller на каждом узле):
+
+1. **Проверить здоровье**: 0 URP, ISR полные, контроллерный quorum жив  
+   (`kafka-topics.sh --describe`, `kafka-metadata-quorum.sh --describe --status`).
+2. **Обновить один узел за раз**, начиная с **не-лидера** партиций, если возможно (или любого, но по одному).
+3. На узле N:
+   - `docker stop kafka-N`
+   - обновить image / пакет
+   - `docker start kafka-N`
+4. **Ждать**:
+   - брокер вошёл в cluster;
+   - **ISR восстановился** для всех партиций (`--describe`);
+   - metadata quorum показывает узел в voters / не отстаёт.
+5. Только после полного восстановления ISR и отсутствия URP — переходить к следующему узлу.
+6. Контроллеры: при combined mode quorum сам переживёт уход одного voter (3 voters → majority=2). Не останавливать два контроллера одновременно.
+7. Финальная проверка: produce/consume, `--describe`, quorum status, URP=0.
+
+Между шагами **обязательно** ждать ISR. Иначе можно уйти в under-min-ISR и остановить запись (`acks=all` + `min.insync.replicas=2`).
+
+## Метрики (минимум 6)
+
+| # | Метрика | Команда |
+|---|---------|---------|
+| 1 | URP (under-replicated partitions) | `kafka-topics.sh --describe` и сравнение Replicas vs Isr |
+| 2 | ISR / leaders | `kafka-topics.sh --describe --topic orders` |
+| 3 | Consumer lag | `kafka-consumer-groups.sh --describe --all-groups` |
+| 4 | Disk / log dirs | `kafka-log-dirs.sh --describe --json` |
+| 5 | Broker API / доступность | `kafka-broker-api-versions.sh --bootstrap-server ...` |
+| 6 | Controller / metadata quorum | `kafka-metadata-quorum.sh --describe --status` |
+
+Скрипт: `scripts/04_metrics.sh`.
+
+## Инцидент
+
+Воспроизведение under-replicated partitions: `scripts/05_incident_urp.sh`  
+Разбор, гипотезы, действия: **runbook.md**.
 
 ## Файлы
 
-| Файл                    | Назначение                          |
-|-------------------------|-------------------------------------|
-| order_service.py        | Event Sourcing + Outbox + API       |
-| projection_service.py   | Идемпотентный consumer + витрина    |
-| relay.py                | Outbox relay                        |
-| saga_handlers.py        | Хореография + компенсации           |
-| init_db.py              | Схема БД                            |
-| demo.sh                 | Полный сценарий с доказательствами |
-| adr.md                  | Architecture Decision Record        |
-| requirements.txt        | Зависимости                         |
+| Файл | Назначение |
+|------|------------|
+| docker-compose.yml | 3× Kafka KRaft + SASL |
+| config/*.properties | client JAAS для admin / producer / analyst |
+| scripts/01_setup_topic_and_acl.sh | топик RF=3 + ACL |
+| scripts/02_test_acl_denied.sh | проверка запрета записи |
+| scripts/03_broker_failure.sh | падение и восстановление |
+| scripts/04_metrics.sh | сбор 6+ метрик |
+| scripts/05_incident_urp.sh | воспроизведение URP |
+| runbook.md | инцидент: симптомы → метрики → действия |
+| README.md | этот файл |
+
+## Пользователи
+
+| User | Password | Права |
+|------|----------|-------|
+| admin | admin-secret | super.user |
+| producer-app | producer-secret | Write/Describe на `orders` |
+| analyst | analyst-secret | Read/Describe на `orders` + Read group |
