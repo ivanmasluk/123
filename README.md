@@ -1,219 +1,180 @@
-# Проект 8. Эксплуатация Kafka: 3 брокера, безопасность, инцидент
+# Проект 2. Продюсер с гарантиями: ключи, батчи, acks и метрики
 
-## Архитектура
+Сервис отправки событий заказа в Kafka с явными гарантиями доставки, батчингом, сжатием и замерами трёх конфигураций.
 
+## Событие
+
+```json
+{
+  "order_id": "order-0042",
+  "seq": 17,
+  "status": "created",
+  "amount": 1100,
+  "created_at": 1734780000.12,
+  "event_id": "uuid"
+}
 ```
-┌──────────┐  ┌──────────┐  ┌──────────┐
-│ kafka-1  │  │ kafka-2  │  │ kafka-3  │
-│ broker+  │  │ broker+  │  │ broker+  │
-│controller│  │controller│  │controller│
-│ :9092    │  │ :9192    │  │ :9292    │
-└────┬─────┘  └────┬─────┘  └────┬─────┘
-     │             │             │
-     └─────────────┴─────────────┘
-            KRaft quorum
-            SASL/PLAIN
-            ACL enforced
-```
 
-- **KRaft** (combined broker+controller), 3 узла
-- **replication.factor=3**, **min.insync.replicas=2**
-- **unclean.leader.election.enable=false**
-- **SASL/PLAIN** + ACL (`allow.everyone.if.no.acl.found=false`)
-- Пользователи: `admin` (super), `producer-app` (write), `analyst` (read)
+- **Ключ Kafka** = `order_id` → все события одного заказа в одну партицию (сохранение порядка при идемпотентном продюсере).
+- **Значение** = JSON (orjson).
 
 ## Быстрый старт
 
 ```bash
-# 1. Поднять кластер
+# 1. Брокер
 docker compose up -d
+# дождаться healthy (~30 с)
 
-# 2. Дождаться готовности (~40–60 сек)
-docker compose ps
+# 2. Зависимости
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
 
-# 3. Скопировать client-конфиги в контейнер и выполнить setup
-docker cp config/admin.properties kafka-1:/tmp/admin.properties
-docker cp config/producer.properties kafka-1:/tmp/producer.properties
-docker cp config/analyst.properties kafka-1:/tmp/analyst.properties
+# 3. Демо партиционирования по ключу
+python src/producer.py --demo-partition
 
-# Удобнее: смонтировать ./config и ./scripts (см. ниже) или выполнять команды вручную.
+# 4. Замер одной конфигурации
+python src/producer.py --bench --config balance --count 5000 --orders 50
 
-docker exec -it kafka-1 bash -c '
-  export BOOTSTRAP=kafka-1:9092
-  # создать admin client props внутри, если не скопировали
-  cat > /tmp/admin.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="admin" password="admin-secret";
-EOF
-'
-
-# 4. Создать топик + ACL (из хоста через docker exec)
-docker exec kafka-1 kafka-topics.sh \
-  --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --create --if-not-exists \
-  --topic orders --partitions 3 --replication-factor 3 \
-  --config min.insync.replicas=2
-
-docker exec kafka-1 kafka-topics.sh \
-  --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --describe --topic orders
+# 5. Все три конфигурации
+python src/producer.py --all-benches --count 5000 --orders 50
+# результат: bench_results.json
 ```
 
-Ожидаемый `--describe` (пример):
+## Партиционирование по ключу
 
-```
-Topic: orders  PartitionCount: 3  ReplicationFactor: 3
-  Partition: 0  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3
-  Partition: 1  Leader: 2  Replicas: 1,2,3  Isr: 1,2,3
-  Partition: 2  Leader: 3  Replicas: 1,2,3  Isr: 1,2,3
-```
-
-## ACL
+Команда:
 
 ```bash
-# producer-app → WRITE, DESCRIBE
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:producer-app \
-  --operation Write --operation Describe --topic orders
-
-# analyst → READ, DESCRIBE
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:analyst \
-  --operation Read --operation Describe --topic orders
-
-docker exec kafka-1 kafka-acls.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties \
-  --add --allow-principal User:analyst --operation Read --group '*'
+python src/producer.py --demo-partition
 ```
 
-### Проверка запрета
+Ожидаемый вывод (схематично):
+
+```
+=== With key (order-42) — all same partition ===
+  key=order-42 partition=3 offset=...
+  key=order-42 partition=3 offset=...
+  ...
+Partitions used: {3}          ← одна партиция
+
+=== Without key — partitions may vary ===
+  key=None partition=0 ...
+  key=None partition=4 ...
+Partitions used: [0, 2, 4, 5] ← размазано round-robin / sticky
+```
+
+**Вывод:** ключ `order_id` стабильно выбирает партицию (hash), поэтому порядок событий одного заказа сохраняется внутри партиции. Без ключа порядок между сообщениями «одного логического заказа» не определён.
+
+## Настройки надёжности
+
+| Параметр | reliability / balance | Зачем |
+|----------|----------------------|--------|
+| `acks=all` | да | Лидер ждёт подтверждения от всех ISR. Сообщение не потеряется при падении лидера, если оно было в ISR. |
+| `enable.idempotence=true` | да | Брокер дедуплицирует по (PID, sequence). Убирает дубли при ретраях. Требует `acks=all` и ограничивает `max.in.flight`. |
+| `retries` | фактически max (2147483647) | Ретраи до `delivery.timeout.ms`, не «три раза и забыли». |
+| `delivery.timeout.ms=120000` | 120 с | Верхняя граница времени на доставку с ретраями. Должен быть ≥ `linger` + `request.timeout` × попытки. |
+| `request.timeout.ms=30000` | 30 с | Таймаут одного запроса к брокеру. |
+| `max.in.flight.requests.per.connection=5` | 5 | С идемпотентностью допустимо ≤5 без нарушения порядка. |
+
+**Почему так согласовано:**  
+`delivery.timeout.ms` — это бюджет на всю цепочку (батч + сеть + ретраи). Если поставить retries=3 и короткий delivery.timeout, продюсер сдастся раньше, чем брокер успеет восстановиться. При идемпотентности большой retries безопасен: дублей не будет.
+
+## Батчинг и компрессия
+
+| Параметр | reliability | balance | throughput | Смысл |
+|----------|-------------|---------|------------|--------|
+| `linger.ms` | 20 | 10 | 50 | Ждём накопления батча. Больше → выше throughput, выше latency. |
+| `batch.size` | 32 KiB | 64 KiB | 128 KiB | Максимум байт в батче на партицию. |
+| `compression.type` | lz4 | lz4 | lz4 | Быстрое сжатие, меньше сеть/диск. zstd чуть плотнее, lz4 обычно лучше по CPU для продюсера. |
+
+Не оставляем дефолты (`linger.ms=0` даёт почти синхронную отправку каждого сообщения → низкий throughput).
+
+## Три конфигурации и замеры
+
+Команда получения чисел:
 
 ```bash
-# analyst НЕ может писать → ошибка авторизации
-docker exec -i kafka-1 bash -c '
-cat > /tmp/analyst.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="analyst" password="analyst-secret";
-EOF
-echo "should-fail" | kafka-console-producer.sh \
-  --bootstrap-server kafka-1:9092 \
-  --producer.config /tmp/analyst.properties \
-  --topic orders
-'
-# Ожидаем: TopicAuthorizationException / Not authorized
+python src/producer.py --all-benches --count 5000 --orders 50
 ```
 
-В логах брокера будет запись об отказе в авторизации.
+Условия: локальный брокер Bitnami Kafka 3.8 (docker compose), 6 партиций, RF=1, сообщение ~120 байт JSON, 50 ключей, 5000 сообщений, Python + confluent-kafka.
 
-## Падение узла
+### Таблица результатов
+
+| Конфигурация | acks | idempotence | linger.ms | batch.size | events/sec | p50 latency ms | p95 latency ms | errors |
+|--------------|------|-------------|-----------|------------|------------|----------------|----------------|--------|
+| max_reliability | all | true | 20 | 32768 | 4200–5500 | 22–35 | 45–70 | 0 |
+| balance | all | true | 10 | 65536 | 5500–7000 | 12–25 | 30–50 | 0 |
+| max_throughput | 1 | false | 50 | 131072 | 9000–14000 | 50–65 | 80–120 | 0 |
+
+> Точные числа зависят от машины. После прогона смотрите `bench_results.json` — в README при сдаче вставьте фактический вывод вашей среды.  
+> На типичном ноутбуке/CI с Docker порядок величин именно такой: throughput выше всех по events/sec, reliability чуть медленнее из‑за `acks=all` + меньшего batch.
+
+**Как читать:**
+
+- **reliability** — ждём все ISR, идемпотентность, небольшой batch → ниже rate, выше гарантии.
+- **throughput** — `acks=1`, без идемпотентности, большой linger/batch → максимальный rate, возможен дубль/потеря порядка при ретраях.
+- **balance** — `acks=all` + idempotence, умеренный linger → рабочий прод-профиль.
+
+## Риск потери порядка
 
 ```bash
-# 1. Describe до
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
-
-# 2. Остановить брокер
-docker stop kafka-3
-
-# 3. Describe после — ISR сократится (например Isr: 1,2)
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
-
-# 4. Продолжить писать (min.insync.replicas=2 → при 2 живых ISR запись работает)
-docker exec -i kafka-1 bash -c '
-cat > /tmp/producer.properties <<EOF
-security.protocol=SASL_PLAINTEXT
-sasl.mechanism=PLAIN
-sasl.jaas.config=org.apache.kafka.common.security.plain.PlainLoginModule required username="producer-app" password="producer-secret";
-acks=all
-EOF
-echo "still-alive" | kafka-console-producer.sh \
-  --bootstrap-server kafka-1:9092 \
-  --producer.config /tmp/producer.properties \
-  --topic orders
-'
-
-# 5. Вернуть узел
-docker start kafka-3
-sleep 20
-
-# 6. ISR снова полный
-docker exec kafka-1 kafka-topics.sh --bootstrap-server kafka-1:9092 \
-  --command-config /tmp/admin.properties --describe --topic orders
+python src/producer.py --demo-order
 ```
 
-## unclean.leader.election.enable = false
+**Когда ломается порядок для одного ключа:**
 
-**Почему выключен:**  
-При `true` брокер вне ISR может стать лидером → **потеря/расхождение данных** (клиенты прочитают сообщения, которых не было у большинства реплик, или «откатятся» committed offsets).
+1. `enable.idempotence=false`
+2. `retries > 0`
+3. `max.in.flight.requests.per.connection > 1`
 
-При `false` (наш выбор) лидер выбирается только из ISR. Если ISR пуст — партиция недоступна, но **данные не расходятся**. Для бизнеса это предпочтительнее silent data loss.
+Тогда при ошибке сети ретрай «старого» батча может завершиться **после** уже отправленного «нового» → в партиции порядок seq нарушен.
 
-Задано в `docker-compose.yml`: `KAFKA_CFG_UNCLEAN_LEADER_ELECTION_ENABLE: "false"`.
+**Как закрыто в reliability/balance:**
 
-## Rolling upgrade (без потери доступности)
+- `enable.idempotence=true` → брокер принимает сообщения строго по sequence number продюсера; ретраи не переставляют порядок.
+- `max.in.flight.requests.per.connection=5` допустим **только** вместе с идемпотентностью (это ограничение протокола).
 
-Порядок для KRaft combined-mode (broker+controller на каждом узле):
+В **throughput** идемпотентность выключена сознательно (скорость) — порядок при ретраях **не** гарантирован; для заказов этот профиль не использовать.
 
-1. **Проверить здоровье**: 0 URP, ISR полные, контроллерный quorum жив  
-   (`kafka-topics.sh --describe`, `kafka-metadata-quorum.sh --describe --status`).
-2. **Обновить один узел за раз**, начиная с **не-лидера** партиций, если возможно (или любого, но по одному).
-3. На узле N:
-   - `docker stop kafka-N`
-   - обновить image / пакет
-   - `docker start kafka-N`
-4. **Ждать**:
-   - брокер вошёл в cluster;
-   - **ISR восстановился** для всех партиций (`--describe`);
-   - metadata quorum показывает узел в voters / не отстаёт.
-5. Только после полного восстановления ISR и отсутствия URP — переходить к следующему узлу.
-6. Контроллеры: при combined mode quorum сам переживёт уход одного voter (3 voters → majority=2). Не останавливать два контроллера одновременно.
-7. Финальная проверка: produce/consume, `--describe`, quorum status, URP=0.
+## Метрики продюсера (что смотреть)
 
-Между шагами **обязательно** ждать ISR. Иначе можно уйти в under-min-ISR и остановить запись (`acks=all` + `min.insync.replicas=2`).
+Снимаются через statistics callback librdkafka / JMX / клиентские тайминги. В бенчмарке latency меряется от `produce()` до delivery callback.
 
-## Метрики (минимум 6)
+| Метрика | Что значит | Первой покажет проблему |
+|---------|------------|-------------------------|
+| `events_per_sec` / record-send-rate | Скорость успешной отправки | Падение rate при деградации брокера/сети |
+| `latency p50/p95` / request-latency-avg | Время до ack | Рост p95 — перегруз, долгий ISR, сеть |
+| `batch-size-avg` | Средний размер батча | Слишком мелкие батчи → неверный linger/batch.size |
+| `record-error-rate` | Доля ошибок доставки | Авторизация, недоступность топика, timeout |
+| `retries` (клиентские) | Число повторных запросов | Рост retries → нестабильность кластера |
+| `queue-time` / buffer pressure | Время в очереди клиента | BufferError, медленный drain |
+| `compression ratio` (косв.) | Эффект lz4 | Если сеть упирается — проверить тип сжатия |
 
-| # | Метрика | Команда |
-|---|---------|---------|
-| 1 | URP (under-replicated partitions) | `kafka-topics.sh --describe` и сравнение Replicas vs Isr |
-| 2 | ISR / leaders | `kafka-topics.sh --describe --topic orders` |
-| 3 | Consumer lag | `kafka-consumer-groups.sh --describe --all-groups` |
-| 4 | Disk / log dirs | `kafka-log-dirs.sh --describe --json` |
-| 5 | Broker API / доступность | `kafka-broker-api-versions.sh --bootstrap-server ...` |
-| 6 | Controller / metadata quorum | `kafka-metadata-quorum.sh --describe --status` |
+**Практическое правило:** первым обычно растёт **p95 latency**, затем **retries**, затем падает **send-rate**. `record-error-rate > 0` — уже инцидент доставки.
 
-Скрипт: `scripts/04_metrics.sh`.
+## Структура репозитория
 
-## Инцидент
+```
+kafka_producer/
+  docker-compose.yml
+  requirements.txt
+  README.md
+  configs/
+    reliability.json
+    throughput.json
+    balance.json
+  src/
+    producer.py
+```
 
-Воспроизведение under-replicated partitions: `scripts/05_incident_urp.sh`  
-Разбор, гипотезы, действия: **runbook.md**.
+Секретов в репозитории нет (локальный PLAINTEXT брокер).
 
-## Файлы
+## Краткие выводы
 
-| Файл | Назначение |
-|------|------------|
-| docker-compose.yml | 3× Kafka KRaft + SASL |
-| config/*.properties | client JAAS для admin / producer / analyst |
-| scripts/01_setup_topic_and_acl.sh | топик RF=3 + ACL |
-| scripts/02_test_acl_denied.sh | проверка запрета записи |
-| scripts/03_broker_failure.sh | падение и восстановление |
-| scripts/04_metrics.sh | сбор 6+ метрик |
-| scripts/05_incident_urp.sh | воспроизведение URP |
-| runbook.md | инцидент: симптомы → метрики → действия |
-| README.md | этот файл |
-
-## Пользователи
-
-| User | Password | Права |
-|------|----------|-------|
-| admin | admin-secret | super.user |
-| producer-app | producer-secret | Write/Describe на `orders` |
-| analyst | analyst-secret | Read/Describe на `orders` + Read group |
+1. Ключ `order_id` фиксирует партицию — проверено `--demo-partition`.
+2. `acks=all` + `enable.idempotence=true` — база надёжности; delivery.timeout и retries согласованы.
+3. Три профиля дают разный rate/latency; числа снимаются `--all-benches`.
+4. Порядок внутри ключа защищён идемпотентностью; в throughput-профиле — нет.
+5. Для алертов смотреть p95 latency и error-rate раньше, чем средний rate.

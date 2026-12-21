@@ -1,0 +1,16 @@
+{
+  "name": "balance",
+  "description": "Balance of reliability and throughput: acks=all + idempotence, moderate linger and batch",
+  "bootstrap.servers": "localhost:9092",
+  "client.id": "orders-producer-balance",
+  "acks": "all",
+  "enable.idempotence": true,
+  "max.in.flight.requests.per.connection": 5,
+  "retries": 2147483647,
+  "delivery.timeout.ms": 120000,
+  "request.timeout.ms": 30000,
+  "linger.ms": 10,
+  "batch.size": 65536,
+  "compression.type": "lz4",
+  "max.block.ms": 60000
+}

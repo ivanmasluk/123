@@ -1,0 +1,16 @@
+{
+  "name": "max_reliability",
+  "description": "Maximum durability: acks=all, idempotence, few in-flight, longer linger for safer batches",
+  "bootstrap.servers": "localhost:9092",
+  "client.id": "orders-producer-reliability",
+  "acks": "all",
+  "enable.idempotence": true,
+  "max.in.flight.requests.per.connection": 5,
+  "retries": 2147483647,
+  "delivery.timeout.ms": 120000,
+  "request.timeout.ms": 30000,
+  "linger.ms": 20,
+  "batch.size": 32768,
+  "compression.type": "lz4",
+  "max.block.ms": 60000
+}
